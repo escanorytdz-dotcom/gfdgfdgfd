@@ -1,4 +1,4 @@
-name: Fast Win RDP
+name: xww
 
 on:
   workflow_dispatch:
