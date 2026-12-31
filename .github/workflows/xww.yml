@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fast-win-rdp
+  group: xww
   cancel-in-progress: true
 
 jobs:
