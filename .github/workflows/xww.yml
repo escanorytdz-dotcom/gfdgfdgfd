@@ -1,0 +1,51 @@
+name: Fast Win RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-win-rdp
+  cancel-in-progress: true
+
+jobs:
+  rdp:
+    # Pin the oldest currently supported x64 Windows image.
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate required secrets
+        shell: pwsh
+        env:
+          TAIL_KEY: ${{ secrets.TAIL_KEY }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAIL_KEY)) {
+            throw "Missing repository secret: TAIL_KEY"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing repository secret: RDP_PASSWORD"
+          }
+          if ($env:RDP_PASSWORD.Length -ne 10) {
+            throw "RDP_PASSWORD must be exactly 10 characters long."
+          }
+
+          Write-Output "::add-mask::$env:TAIL_KEY"
+          Write-Output "::add-mask::$env:RDP_PASSWORD"
+          Write-Host "Required secrets are present."
+
+      - name: Download Tailscale
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "tailscale-setup.exe"
+          Write-Host "Downloading Tailscale installer..."
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $installer
+
+          if (!(Test-Path $installer)) {
+            throw "Tailscale installer download failed."
+          }
