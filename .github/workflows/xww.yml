@@ -1,4 +1,4 @@
-name: xww
+name: XWW
 
 on:
   workflow_dispatch:
@@ -49,3 +49,130 @@ jobs:
           if (!(Test-Path $installer)) {
             throw "Tailscale installer download failed."
           }
+
+      - name: Install and connect Tailscale
+        shell: pwsh
+        env:
+          TAIL_KEY: ${{ secrets.TAIL_KEY }}
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "tailscale-setup.exe"
+          Write-Host "Installing Tailscale..."
+          $install = Start-Process `
+            -FilePath $installer `
+            -ArgumentList @("/quiet", "/norestart") `
+            -Wait `
+            -PassThru
+
+          if ($install.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed with exit code $($install.ExitCode)."
+          }
+
+          $tailscale = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          if (!(Test-Path $tailscale)) {
+            throw "tailscale.exe was not found after installation."
+          }
+
+          Write-Host "Connecting this temporary runner to your tailnet..."
+          & $tailscale up "--auth-key=$env:TAIL_KEY" --unattended "--hostname=gh-win-$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale failed to authenticate or connect."
+          }
+
+          $tsIp = (& $tailscale ip -4 | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($tsIp)) {
+            throw "Tailscale connected but did not return an IPv4 address."
+          }
+          $tsIp = $tsIp.Trim()
+
+          "TAILSCALE_IP=$tsIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Tailscale connected."
+          Write-Host "Tailscale IPv4: $tsIp"
+
+      - name: Configure runner account and secure RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $account = Get-LocalUser -Name "runneradmin" -ErrorAction Stop
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name $account.Name -Password $securePassword
+          Enable-LocalUser -Name $account.Name
+          Write-Host "runneradmin password has been set from the repository secret."
+
+          $terminalServerPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $rdpTcpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+
+          Set-ItemProperty -Path $terminalServerPath -Name "fDenyTSConnections" -Value 0 -Type DWord
+          Set-ItemProperty -Path $rdpTcpPath -Name "UserAuthentication" -Value 1 -Type DWord
+
+          Set-Service -Name "TermService" -StartupType Automatic
+          Start-Service -Name "TermService"
+
+          # Disable the broad built-in rules and allow RDP only from Tailscale IPv4 peers.
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+
+          Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+          Get-NetFirewallRule -DisplayName "RDP via Tailscale only" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP via Tailscale only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any | Out-Null
+
+          Write-Host "RDP is enabled with Network Level Authentication."
+          Write-Host "The Windows Firewall permits RDP only from Tailscale IPv4 addresses."
+
+      - name: Show connection details
+        shell: pwsh
+        run: |
+          Write-Host "=============================================="
+          Write-Host "RDP READY"
+          Write-Host ("Address : {0}:3389" -f $env:TAILSCALE_IP)
+          Write-Host "Username: runneradmin"
+          Write-Host "Password: use the value stored in the RDP_PASSWORD repository secret"
+          Write-Host "=============================================="
+          Write-Host "Connect from a device signed in to the same Tailscale network."
+          Write-Host "Do not publish the Tailscale IP or share access to your tailnet."
+
+      - name: Keep session alive (hidden console, up to 5 hours 45 minutes)
+        shell: pwsh
+        run: |
+          $end = (Get-Date).AddMinutes(345)
+          Write-Host "Keeping the Windows runner available until the session limit..."
+
+          # Hide this PowerShell step's console window without closing its process.
+          # If the host exposes no console window, this safely does nothing.
+          try {
+            Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeConsoleWindow {
+              [DllImport("kernel32.dll")]
+              public static extern IntPtr GetConsoleWindow();
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+          }
+          "@
+            $consoleHandle = [NativeConsoleWindow]::GetConsoleWindow()
+            if ($consoleHandle -ne [IntPtr]::Zero) {
+              # SW_HIDE = 0. This hides the window; it does not terminate the runner.
+              [void][NativeConsoleWindow]::ShowWindow($consoleHandle, 0)
+            }
+          }
+          catch {
+            Write-Warning "Could not hide this step's console window: $($_.Exception.Message)"
+          }
+
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 60
+          }
+
+          Write-Host "Session time reached. The GitHub-hosted runner will shut down."
